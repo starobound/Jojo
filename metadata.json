@@ -1,0 +1,6 @@
+{
+  "name": "Bizarre Overdrive",
+  "description": "A chaotic 3D anime Stand action-story game featuring custom heroes, modular Stands, over-the-top poses, time-stop finishers, and destructible environments.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

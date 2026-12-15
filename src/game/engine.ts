@@ -1,6 +1,11 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { SoundEngine } from './audio';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { MusicMood, SoundEngine } from './audio';
 import {
   applyPoseToRigs,
   ArticulatedRig,
@@ -180,6 +185,10 @@ const _color = new THREE.Color();
 export class StandGameEngine {
   private container: HTMLElement;
   private renderer: THREE.WebGLRenderer;
+  private composer: EffectComposer | null = null;
+  private bloomPass: UnrealBloomPass | null = null;
+  private gradePass: ShaderPass | null = null;
+  private lastMood: MusicMood = 'off';
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
   private isSoftwareGl: boolean;
@@ -398,6 +407,7 @@ export class StandGameEngine {
     pmremGenerator.dispose();
 
     this.camera = new THREE.PerspectiveCamera(56, width / height, 0.2, 220);
+    this.setupPostProcessing(width, height);
     this.camera.position.set(0, 4.2, 20);
 
     const aniso = this.renderer.capabilities.getMaxAnisotropy();
@@ -470,6 +480,120 @@ export class StandGameEngine {
     this.handleResize();
   }
 
+  private setupPostProcessing(width: number, height: number): void {
+    if (this.isSoftwareGl) return;
+    try {
+      const pr = Math.min(window.devicePixelRatio, 2);
+      const target = new THREE.WebGLRenderTarget(width * pr, height * pr, {
+        type: THREE.HalfFloatType,
+        samples: 4, // keep MSAA edges through the post chain
+      });
+      const composer = new EffectComposer(this.renderer, target);
+      composer.setPixelRatio(pr);
+      composer.setSize(width, height);
+      composer.addPass(new RenderPass(this.scene, this.camera));
+
+      const bloom = new UnrealBloomPass(new THREE.Vector2(width, height), 0.38, 0.65, 0.82);
+      composer.addPass(bloom);
+
+      // Color grade: soft vignette + chromatic aberration that spikes on impacts
+      const grade = new ShaderPass({
+        uniforms: {
+          tDiffuse: { value: null },
+          uAberration: { value: 0 },
+          uVignette: { value: 0.42 },
+          uTint: { value: new THREE.Vector3(1.0, 1.0, 1.0) },
+        },
+        vertexShader: `
+          varying vec2 vUv;
+          void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }
+        `,
+        fragmentShader: `
+          uniform sampler2D tDiffuse;
+          uniform float uAberration;
+          uniform float uVignette;
+          uniform vec3 uTint;
+          varying vec2 vUv;
+          void main() {
+            vec2 c = vUv - 0.5;
+            float d = dot(c, c);
+            vec2 off = c * uAberration * (0.4 + d * 3.0);
+            float r = texture2D(tDiffuse, vUv + off).r;
+            float g = texture2D(tDiffuse, vUv).g;
+            float b = texture2D(tDiffuse, vUv - off).b;
+            vec3 col = vec3(r, g, b) * uTint;
+            col *= 1.0 - smoothstep(0.12, 0.62, d) * uVignette;
+            gl_FragColor = vec4(col, 1.0);
+          }
+        `,
+      });
+      composer.addPass(grade);
+      composer.addPass(new OutputPass());
+
+      this.composer = composer;
+      this.bloomPass = bloom;
+      this.gradePass = grade;
+    } catch {
+      this.composer = null;
+      this.bloomPass = null;
+      this.gradePass = null;
+    }
+  }
+
+  private renderFrame(): void {
+    if (this.composer) this.composer.render();
+    else this.renderer.render(this.scene, this.camera);
+  }
+
+  /** Per-frame post FX tuning and adaptive music selection. */
+  private updateAudioVisualFx(dt: number): void {
+    const stopped = this.timeStopRemaining > 0;
+
+    if (this.bloomPass && this.gradePass) {
+      const targetBloom = stopped ? 0.85 : 0.38 + this.cameraTrauma * 0.5;
+      this.bloomPass.strength += (targetBloom - this.bloomPass.strength) * (1 - Math.exp(-6 * dt));
+      const u = this.gradePass.uniforms;
+      const targetAb = 0.0012 + this.cameraTrauma * this.cameraTrauma * 0.014;
+      u.uAberration.value += (targetAb - u.uAberration.value) * (1 - Math.exp(-12 * dt));
+      u.uVignette.value = stopped ? 0.75 : 0.42;
+      const tint = u.uTint.value as THREE.Vector3;
+      const tr = stopped ? 0.82 : 1.0;
+      const tb = stopped ? 1.12 : 1.0;
+      tint.x += (tr - tint.x) * (1 - Math.exp(-8 * dt));
+      tint.z += (tb - tint.z) * (1 - Math.exp(-8 * dt));
+    }
+
+    let mood: MusicMood = this.lastMood;
+    switch (this.phase) {
+      case 'title':
+      case 'customizing':
+        mood = 'title';
+        break;
+      case 'story':
+        mood = 'explore';
+        break;
+      case 'playing': {
+        const alive = this.enemies.filter((e) => !e.dead);
+        mood = alive.some((e) => e.isBoss)
+          ? 'finale'
+          : alive.length > 0
+            ? 'battle'
+            : 'explore';
+        break;
+      }
+      case 'paused':
+        break; // keep current score, just muffled
+      case 'gameover':
+        mood = 'off';
+        break;
+    }
+    if (mood !== this.lastMood) {
+      this.lastMood = mood;
+      this.sound.setMusicMood(mood);
+    }
+    this.sound.setMusicMuffled(stopped || this.phase === 'paused');
+  }
+
   private setupLighting(): void {
     this.hemiLight = new THREE.HemisphereLight('#bae6fd', '#3b0764', 0.78);
     this.scene.add(this.hemiLight);
@@ -477,7 +601,7 @@ export class StandGameEngine {
     this.keyLight = new THREE.DirectionalLight('#fff4d6', 1.48);
     this.keyLight.position.set(22, 34, 24);
     this.keyLight.castShadow = true;
-    this.keyLight.shadow.mapSize.set(1024, 1024);
+    this.keyLight.shadow.mapSize.set(this.isSoftwareGl ? 1024 : 2048, this.isSoftwareGl ? 1024 : 2048);
     const d = 36;
     this.keyLight.shadow.camera.left = -d;
     this.keyLight.shadow.camera.right = d;
@@ -673,7 +797,7 @@ export class StandGameEngine {
     this.profile = structuredClone(next);
     this.rebuildPlayerRigs(previewPose);
     if (this.phase === 'customizing') {
-      this.renderer.render(this.scene, this.camera);
+      this.renderFrame();
     }
     this.emitHud(true);
   }
@@ -685,7 +809,7 @@ export class StandGameEngine {
     this.spawnCallout('menacing', this.playerPos.x, 3.2, this.playerPos.z);
     applyPoseToRigs(poseId, this.heroRig, this.standRig, 1);
     if (this.phase === 'customizing') {
-      this.renderer.render(this.scene, this.camera);
+      this.renderFrame();
     }
   }
 
@@ -766,7 +890,7 @@ export class StandGameEngine {
       applyPoseToRigs(this.profile.hero.favoritePose, this.heroRig, this.standRig, 1);
       this.syncRigPositions(0);
       this.snapCustomizingCamera();
-      this.renderer.render(this.scene, this.camera);
+      this.renderFrame();
     } else if (nextPhase === 'title') {
       this.setWorldVisibilityForStage(false);
       this.playerPos.set(0, 0, 12);
@@ -2203,7 +2327,7 @@ export class StandGameEngine {
       const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
 
       this.update(dt, now);
-      this.renderer.render(this.scene, this.camera);
+      this.renderFrame();
 
       if (this.isSoftwareGl) {
         this.afterDraw(tick);
@@ -2259,6 +2383,7 @@ export class StandGameEngine {
       if (this.banterTimer <= 0) this.companionBanter = null;
     }
 
+    this.updateAudioVisualFx(dt);
     this.updateShockwaves(dt);
     this.updateCallouts(dt);
 
@@ -3702,9 +3827,10 @@ export class StandGameEngine {
     this.camera.fov = aspect < 1 ? 66 : aspect > 1.75 ? 54 : 58;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height);
+    this.composer?.setSize(width, height);
     if (this.phase === 'customizing') {
       this.snapCustomizingCamera();
-      this.renderer.render(this.scene, this.camera);
+      this.renderFrame();
     }
   }
 
@@ -3735,6 +3861,8 @@ export class StandGameEngine {
     this.metalBumpTex.dispose();
     this.brickBumpTex.dispose();
     Object.values(this.calloutTextures).forEach((t) => t.dispose());
+    this.sound.setMusicMood('off');
+    this.composer?.dispose();
     this.renderer.dispose();
     if (dom.parentNode === this.container) {
       this.container.removeChild(dom);
